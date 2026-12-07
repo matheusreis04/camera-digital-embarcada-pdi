@@ -1,0 +1,806 @@
+"""interface.py — interface gráfica do projeto (PyQt6, tema escuro).
+
+    py ferramentas/interface.py      (ou dois cliques em interface.bat)
+
+Aba "ISP no PC": abre um .raw (ou gera um sintético), roda o ISP de referência
+(pc/isp.py) e, se marcado, o ISP em C (firmware/isp) no mesmo RAW. Mostra as etapas
+com histogramas, os parâmetros calculados e a diferença C x Python.
+
+Aba "Placa": compilar, gravar (DFU), monitor serial e fotos. Por baixo roda
+ferramentas/placa.py com QProcess, sem abrir janelas de console.
+
+Precisa de: PyQt6, numpy, matplotlib, pyserial (aba Placa) e gcc (comparação com o C).
+"""
+
+import glob
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+import matplotlib
+import numpy as np
+
+matplotlib.use("QtAgg")
+import matplotlib.image  # noqa: E402
+from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,  # noqa: E402
+                                               NavigationToolbar2QT)
+from matplotlib.figure import Figure  # noqa: E402
+from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QTimer, QUrl  # noqa: E402
+from PyQt6.QtCore import pyqtSignal  # noqa: E402
+from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QPalette,  # noqa: E402
+                         QTextCharFormat, QTextCursor)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,  # noqa: E402
+                             QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+                             QMessageBox, QPlainTextEdit, QPushButton, QTabWidget,
+                             QVBoxLayout, QWidget)
+
+RAIZ = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+for sub in ("pc", os.path.join("firmware", "isp", "teste"), "ferramentas"):
+    sys.path.insert(0, os.path.join(RAIZ, sub))
+import compara  # noqa: E402  (firmware/isp/teste/compara.py: compila e roda o C)
+import isp  # noqa: E402  (pc/isp.py: a referência)
+import placa  # noqa: E402  (ferramentas/placa.py)
+
+PLACA_PY = os.path.join(RAIZ, "ferramentas", "placa.py")
+CAPTURAS = os.path.join(RAIZ, "capturas")
+SEM_JANELA = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+# ---------------------------------------------------------------- cores (tema escuro)
+FUNDO = "#1e1f22"
+PAINEL = "#2b2d31"
+CAMPO = "#232428"
+BORDA = "#3c3f45"
+TEXTO = "#e3e3e3"
+APAGADO = "#8b9099"
+DESTAQUE = "#4c8bf5"
+CONSOLE = "#151618"
+VERDE = "#4ec9b0"
+VERMELHO = "#f48771"
+AMARELO = "#dcdcaa"
+
+matplotlib.rcParams.update({
+    "figure.facecolor": FUNDO, "axes.facecolor": CAMPO, "savefig.facecolor": FUNDO,
+    "axes.edgecolor": BORDA, "text.color": TEXTO, "axes.labelcolor": TEXTO,
+    "xtick.color": APAGADO, "ytick.color": APAGADO, "axes.titlecolor": TEXTO,
+})
+
+ESTILO = f"""
+QWidget {{ font-size: 10pt; }}
+QGroupBox {{ border: 1px solid {BORDA}; border-radius: 6px; margin-top: 12px;
+             padding: 8px 6px 6px 6px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {APAGADO}; }}
+QPushButton {{ background: {PAINEL}; border: 1px solid {BORDA}; border-radius: 5px;
+               padding: 5px 10px; }}
+QPushButton:hover {{ border-color: {DESTAQUE}; }}
+QPushButton:pressed {{ background: {BORDA}; }}
+QPushButton:disabled {{ color: {APAGADO}; }}
+QPushButton#principal {{ background: {DESTAQUE}; border-color: {DESTAQUE}; color: white;
+                         font-weight: bold; }}
+QPushButton#principal:disabled {{ background: {BORDA}; border-color: {BORDA}; }}
+QLineEdit, QComboBox, QDoubleSpinBox {{ background: {CAMPO}; border: 1px solid {BORDA};
+               border-radius: 4px; padding: 3px 5px; }}
+QPlainTextEdit {{ background: {CAMPO}; border: 1px solid {BORDA}; border-radius: 4px; }}
+QPlainTextEdit#console {{ background: {CONSOLE}; }}
+QTabWidget::pane {{ border: none; }}
+QTabBar::tab {{ background: {FUNDO}; padding: 7px 18px; border: none; color: {APAGADO}; }}
+QTabBar::tab:selected {{ color: {TEXTO}; border-bottom: 2px solid {DESTAQUE}; }}
+QStatusBar {{ color: {APAGADO}; }}
+QLabel#dica {{ color: {APAGADO}; font-size: 8pt; }}
+"""
+
+
+def aplica_tema(app):
+    app.setStyle("Fusion")
+    p = QPalette()
+    for papel, cor in [
+        (QPalette.ColorRole.Window, FUNDO), (QPalette.ColorRole.WindowText, TEXTO),
+        (QPalette.ColorRole.Base, CAMPO), (QPalette.ColorRole.AlternateBase, PAINEL),
+        (QPalette.ColorRole.Text, TEXTO), (QPalette.ColorRole.Button, PAINEL),
+        (QPalette.ColorRole.ButtonText, TEXTO), (QPalette.ColorRole.Highlight, DESTAQUE),
+        (QPalette.ColorRole.HighlightedText, "#ffffff"), (QPalette.ColorRole.ToolTipBase, PAINEL),
+        (QPalette.ColorRole.ToolTipText, TEXTO), (QPalette.ColorRole.PlaceholderText, APAGADO),
+    ]:
+        p.setColor(papel, QColor(cor))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(APAGADO))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(APAGADO))
+    app.setPalette(p)
+    app.setStyleSheet(ESTILO)
+
+
+# ---------------------------------------------------------------- utilidades
+
+def para_8bits(rgb):
+    return np.round(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+
+
+def psnr(a, b):
+    mse = np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2)
+    return float("inf") if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+
+
+def desenha_histograma(ax, img):
+    if img.ndim == 2:
+        ax.plot(np.bincount(img.ravel(), minlength=256), color=TEXTO, lw=0.7)
+    else:
+        for c, cor in enumerate(("#ff6b6b", "#51cf66", "#4dabf7")):
+            ax.plot(np.bincount(img[..., c].ravel(), minlength=256), color=cor, lw=0.7)
+    ax.set_xlim(0, 255)
+    ax.set_yticks([])
+    ax.tick_params(labelsize=7)
+
+
+def caixa(titulo, *widgets):
+    g = QGroupBox(titulo)
+    lay = QVBoxLayout(g)
+    lay.setSpacing(5)
+    for w in widgets:
+        lay.addWidget(w)
+    return g
+
+
+def dica(texto):
+    r = QLabel(texto)
+    r.setObjectName("dica")
+    r.setWordWrap(True)
+    return r
+
+
+def botao(texto, acao, principal=False):
+    b = QPushButton(texto)
+    b.clicked.connect(acao)
+    if principal:
+        b.setObjectName("principal")
+    return b
+
+
+def fonte_mono(tamanho=9):
+    f = QFont("Consolas", tamanho)
+    f.setStyleHint(QFont.StyleHint.Monospace)
+    return f
+
+
+class Sinal(QObject):
+    """Leva resultados da thread de trabalho para a thread da janela."""
+    pronto = pyqtSignal(object)
+
+
+# ====================================================================== aba ISP
+
+class AbaISP(QWidget):
+    def __init__(self, janela):
+        super().__init__()
+        self.janela = janela
+        self.raw = None
+        self.nome = ""
+        self.final = None
+        self.c_compilado = False
+        self.sinal = Sinal()
+        self.sinal.pronto.connect(self._resultado)
+        self._monta()
+
+    # ------------------------------------------------------------ layout
+    def _monta(self):
+        raiz = QHBoxLayout(self)
+        lado = QVBoxLayout()
+
+        self.rotulo_raw = dica("nenhuma imagem")
+        lado.addWidget(caixa("Imagem RAW",
+                             botao("Abrir .raw...", self.abre_raw),
+                             botao("Gerar RAW sintético", self.gera_sintetico),
+                             self.rotulo_raw))
+
+        g = QGroupBox("Parâmetros do ISP")
+        form = QFormLayout(g)
+        self.padrao = QComboBox()
+        self.padrao.addItems(isp.PADROES)
+        self.padrao.setCurrentText("BGGR")
+        self.wb = QComboBox()
+        self.wb.addItems(["grayworld", "whitepatch"])
+        self.contraste = QComboBox()
+        self.contraste.addItems(["esticamento", "equalizacao"])
+        self.gama = QDoubleSpinBox()
+        self.gama.setRange(0.5, 5.0)
+        self.gama.setSingleStep(0.1)
+        self.gama.setValue(2.2)
+        self.preto = QLineEdit("auto")
+        self.preto.setToolTip('"auto" estima pelo percentil 0,1 %; ou um número de 0 a 254')
+        self.comparar_c = QCheckBox("Comparar com o ISP em C")
+        self.comparar_c.setChecked(True)
+        form.addRow("Padrão Bayer", self.padrao)
+        form.addRow("Balanço de branco", self.wb)
+        form.addRow("Contraste", self.contraste)
+        form.addRow("Gama", self.gama)
+        form.addRow("Nível de preto", self.preto)
+        form.addRow(self.comparar_c)
+        lado.addWidget(g)
+
+        self.botao_processar = botao("▶  Processar", self.processa, principal=True)
+        lado.addWidget(caixa("Ações", self.botao_processar,
+                             botao("Testar os 4 padrões Bayer", self.testa_padroes),
+                             botao("Salvar imagem final (PNG)...", self.salva_final),
+                             botao("Salvar painel (PNG)...", self.salva_painel)))
+
+        self.texto_info = QPlainTextEdit()
+        self.texto_info.setReadOnly(True)
+        self.texto_info.setFont(fonte_mono())
+        self.texto_info.setPlainText("Abra um .raw da placa ou gere um RAW sintético.")
+        lado.addWidget(caixa("Resultado", self.texto_info), 1)
+
+        lado_w = QWidget()
+        lado_w.setLayout(lado)
+        lado_w.setFixedWidth(270)
+        raiz.addWidget(lado_w)
+
+        direita = QVBoxLayout()
+        self.figura = Figure(figsize=(10, 6), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figura)
+        direita.addWidget(NavigationToolbar2QT(self.canvas, self))
+        direita.addWidget(self.canvas, 1)
+        raiz.addLayout(direita, 1)
+
+    # ------------------------------------------------------------ entrada
+    def abre_raw(self, caminho=None):
+        if not caminho:
+            inicio = CAPTURAS if os.path.isdir(CAPTURAS) else RAIZ
+            caminho, _ = QFileDialog.getOpenFileName(self, "Abrir RAW Bayer", inicio,
+                                                     "RAW Bayer 8 bits (*.raw);;Todos (*)")
+        if not caminho:
+            return
+        txt = os.path.splitext(caminho)[0] + ".txt"
+        if os.path.exists(txt):
+            meta = isp.le_meta(txt)
+            w, h = int(meta["largura"]), int(meta["altura"])
+        else:
+            tam = os.path.getsize(caminho)
+            w, h = (320, 240) if tam == 320 * 240 else (640, 480) if tam == 640 * 480 else (0, 0)
+            if not w:
+                w, ok = QInputDialog.getInt(self, "Largura", "Largura da imagem (pixels):", 320,
+                                            2, 4096)
+                if not ok:
+                    return
+                h, ok = QInputDialog.getInt(self, "Altura", "Altura da imagem (pixels):", 240,
+                                            2, 4096)
+                if not ok:
+                    return
+        try:
+            self.raw = isp.le_raw(caminho, w, h)
+        except ValueError as e:
+            QMessageBox.critical(self, "Erro ao abrir", str(e))
+            return
+        self.nome = os.path.splitext(os.path.basename(caminho))[0]
+        self.rotulo_raw.setText(f"{os.path.basename(caminho)}  ·  {w}x{h}")
+        self.processa()
+
+    def gera_sintetico(self):
+        self.raw = compara.raw_sintetico(self.padrao.currentText())
+        self.nome = f"sintetico_{self.padrao.currentText()}"
+        h, w = self.raw.shape
+        self.rotulo_raw.setText(f"RAW sintético ({self.padrao.currentText()})  ·  {w}x{h}\n"
+                                "preto 12, ruído σ 1,5")
+        self.processa()
+
+    def _parametros(self):
+        texto = self.preto.text().strip().lower()
+        if texto in ("", "auto"):
+            preto = None
+        else:
+            preto = float(texto.replace(",", "."))
+            if not 0 <= preto < 255:
+                raise ValueError("nível de preto deve estar entre 0 e 254")
+        return dict(padrao=self.padrao.currentText(), nivel_preto=preto,
+                    wb=self.wb.currentText(), gama=float(self.gama.value()),
+                    contraste=self.contraste.currentText())
+
+    # ------------------------------------------------------------ processamento
+    def processa(self):
+        if self.raw is None:
+            QMessageBox.information(self, "ISP", "Abra um .raw ou gere um RAW sintético primeiro.")
+            return
+        try:
+            params = self._parametros()
+        except ValueError as e:
+            QMessageBox.critical(self, "Parâmetro inválido", str(e))
+            return
+        self.botao_processar.setEnabled(False)
+        self.botao_processar.setText("Processando...")
+        self.janela.status("Rodando o ISP...")
+        raw, comparar = self.raw, self.comparar_c.isChecked()
+        threading.Thread(target=self._trabalho, args=(raw, params, comparar),
+                         daemon=True).start()
+
+    def _trabalho(self, raw, params, comparar):
+        """Roda fora da thread da janela; o resultado volta pelo sinal."""
+        try:
+            t0 = time.perf_counter()
+            final, etapas, info = isp.pipeline(raw, **params)
+            t_py = time.perf_counter() - t0
+            res_c = self._roda_c(raw, params) if comparar else None
+            self.sinal.pronto.emit(("ok", (raw, params, final, etapas, info, t_py, res_c)))
+        except Exception as e:  # mostra qualquer erro na janela em vez de sumir
+            self.sinal.pronto.emit(("erro", e))
+
+    def _roda_c(self, raw, p):
+        if not self.c_compilado:
+            try:
+                compara.compila(None)
+            except SystemExit as e:
+                return {"erro": f"não compilou o C ({e})"}
+            self.c_compilado = True
+        h, w = raw.shape
+        os.makedirs(compara.PASTA_SAIDA, exist_ok=True)
+        prefixo = os.path.join(compara.PASTA_SAIDA, "interface")
+        raw.tofile(prefixo + ".raw")
+        preto = "-1" if p["nivel_preto"] is None else str(p["nivel_preto"])
+        r = subprocess.run([compara.EXE, prefixo + ".raw", str(w), str(h), p["padrao"], p["wb"],
+                            str(p["gama"]), preto, prefixo, p["contraste"]],
+                           capture_output=True, text=True, creationflags=SEM_JANELA)
+        if r.returncode != 0:
+            return {"erro": r.stderr.strip() or "isp_cli falhou"}
+        final = np.fromfile(prefixo + "_final.rgb888", np.uint8).reshape(h, w, 3)
+        return {"final": final, "info": compara.le_info(prefixo + "_info.txt")}
+
+    def _resultado(self, pacote):
+        tipo, dados = pacote
+        self.botao_processar.setEnabled(True)
+        self.botao_processar.setText("▶  Processar")
+        if tipo == "erro":
+            self.janela.status("Erro no processamento")
+            QMessageBox.critical(self, "Erro no ISP", str(dados))
+        else:
+            self._mostra(*dados)
+
+    def _mostra(self, raw, p, final, etapas, info, t_py, res_c):
+        self.final = final
+        imagens = [("RAW cru (mosaico)", raw), ("Demosaico", para_8bits(etapas["demosaico"])),
+                   ("+ Balanço de branco", para_8bits(etapas["wb"])),
+                   ("Final (Python)", final)]
+        c_ok = res_c is not None and "erro" not in res_c
+        if c_ok:
+            imagens.append(("Final (C)", res_c["final"]))
+            # onde C e Python diferem: diferença absoluta x20, em cinza (preto = igual)
+            dif = np.abs(res_c["final"].astype(int) - final.astype(int)).max(axis=2)
+            imagens.append(("Diferença |C − Python| ×20",
+                            np.clip(dif * 20, 0, 255).astype(np.uint8)))
+
+        self.figura.clear()
+        cols = 3
+        blocos = -(-len(imagens) // cols)
+        grade = self.figura.add_gridspec(2 * blocos, cols, height_ratios=[3, 1] * blocos)
+        for j, (titulo, img) in enumerate(imagens):
+            lin, col = divmod(j, cols)
+            ax = self.figura.add_subplot(grade[2 * lin, col])
+            ax.imshow(img, cmap="gray" if img.ndim == 2 else None, vmin=0, vmax=255)
+            ax.set_title(titulo, fontsize=9)
+            ax.axis("off")
+            desenha_histograma(self.figura.add_subplot(grade[2 * lin + 1, col]), img)
+        self.figura.suptitle(f"{self.nome} — {p['padrao']}, {p['wb']}, {p['contraste']}, "
+                             f"gama {p['gama']:g}", fontsize=10)
+        self.canvas.draw()
+
+        g = info["ganhos_wb"]
+        lo, hi = info["limites_contraste"]
+        linhas = [
+            f"Nível de preto: {info['nivel_preto']:.1f}",
+            f"WB R/G/B: {g[0]:.2f} {g[1]:.2f} {g[2]:.2f}",
+            (f"Contraste: {lo:.4f} a {hi:.4f}" if p["contraste"] == "esticamento"
+             else "Contraste: equalização"),
+            f"Tempo Python: {t_py * 1000:.0f} ms",
+        ]
+        if res_c is None:
+            linhas.append("\n(comparação com C desligada)")
+        elif not c_ok:
+            linhas.append(f"\nC: {res_c['erro']}")
+        else:
+            dif = np.abs(res_c["final"].astype(int) - final.astype(int))
+            pp = psnr(res_c["final"], final)
+            limite = 60 if p["contraste"] == "esticamento" else 50
+            linhas += [
+                f"Tempo C (no PC): {res_c['info']['tempos_ms'].sum():.1f} ms",
+                "",
+                "C x Python, imagem final:",
+                f" PSNR {pp:.1f} dB",
+                f"   {'OK' if pp >= limite else 'ATENÇÃO'} (mínimo {limite} dB)",
+                f" dif. máxima: {dif.max()} níveis",
+                f" dif. > 1: {np.mean(dif > 1) * 100:.3f} % amostras",
+            ]
+        self.texto_info.setPlainText("\n".join(linhas))
+        self.janela.status("Pronto")
+
+    # ------------------------------------------------------------ outras ações
+    def testa_padroes(self):
+        if self.raw is None:
+            QMessageBox.information(self, "ISP", "Abra um .raw primeiro.")
+            return
+        try:
+            p = self._parametros()
+        except ValueError as e:
+            QMessageBox.critical(self, "Parâmetro inválido", str(e))
+            return
+        self.janela.status("Testando os 4 padrões...")
+        QApplication.processEvents()
+        self.figura.clear()
+        for j, padrao in enumerate(isp.PADROES):
+            final, _, _ = isp.pipeline(self.raw, **{**p, "padrao": padrao})
+            ax = self.figura.add_subplot(1, 4, j + 1)
+            ax.imshow(final)
+            ax.set_title(padrao, fontsize=11)
+            ax.axis("off")
+        self.figura.suptitle(f"{self.nome}: o padrão certo é o de cores naturais", fontsize=10)
+        self.canvas.draw()
+        self.texto_info.setPlainText("Compare as 4 versões: só uma terá cores naturais.\n\n"
+                                     "Escolha esse padrão em 'Padrão Bayer' e clique em "
+                                     "Processar.")
+        self.janela.status("Pronto")
+
+    def salva_final(self):
+        if self.final is None:
+            return
+        caminho, _ = QFileDialog.getSaveFileName(self, "Salvar imagem final",
+                                                 f"{self.nome}_isp.png", "PNG (*.png)")
+        if caminho:
+            matplotlib.image.imsave(caminho, self.final)
+            self.janela.status(f"Salvo {caminho}")
+
+    def salva_painel(self):
+        caminho, _ = QFileDialog.getSaveFileName(self, "Salvar painel",
+                                                 f"{self.nome}_painel.png", "PNG (*.png)")
+        if caminho:
+            self.figura.savefig(caminho, dpi=130)
+            self.janela.status(f"Salvo {caminho}")
+
+
+# ====================================================================== aba Placa
+
+# Mensagens periódicas do firmware: viram o indicador de "placa viva", não poluem o console.
+RE_VIVO = re.compile(r"^vivo (\d+)\s*$")
+RE_BANNER = re.compile(r"^Camera PDI - firmware")
+RE_STATUS = re.compile(r"^status: (.*)$")
+# Linhas pintadas de vermelho. "0 errors, 0 warnings" do build NÃO conta.
+RE_ERRO = re.compile(r"falh|\berro\b|error:|\b[1-9]\d* errors?\b|não (consegui|achei)"
+                     r"|nenhuma|não apareceu|não existe|exception|traceback")
+
+
+def python_com_console():
+    """O placa.py precisa de um python.exe (não pythonw), senão os programas que ele chama
+    ganham janelas de console próprias. O QProcess já o roda sem janela."""
+    exe = sys.executable
+    if exe.lower().endswith("pythonw.exe"):
+        alternativa = exe[:-len("pythonw.exe")] + "python.exe"
+        if os.path.exists(alternativa):
+            return alternativa
+    return exe
+
+
+class AbaPlaca(QWidget):
+    def __init__(self, janela):
+        super().__init__()
+        self.janela = janela
+        self.proc = None        # tarefa em andamento (compila/grava/foto)
+        self.monitor = None     # processo do monitor serial
+        self.buffers = {}       # pedaços de linha ainda sem '\n', por processo
+        self.depois = None      # tarefa a rodar quando a atual der certo
+        self.espera_foto = None  # (arquivos antes, prazo) enquanto espera uma foto
+        self.ultima_foto = None
+        self.ultimo_vivo = 0.0
+
+        self._monta()
+        self.relogio = QTimer(self)
+        self.relogio.timeout.connect(self._tique)
+        self.relogio.start(200)
+
+    def _monta(self):
+        raiz = QHBoxLayout(self)
+        lado = QVBoxLayout()
+
+        self.workspace = QLineEdit(placa.WORKSPACE)
+        self.projeto = QLineEdit(placa.PROJETO)
+        g = QGroupBox("Projeto do CubeIDE")
+        form = QFormLayout(g)
+        form.addRow("Workspace", self.workspace)
+        form.addRow("Projeto", self.projeto)
+        form.addRow(dica("Para compilar aqui, o CubeIDE precisa estar fechado."))
+        lado.addWidget(g)
+
+        self.botoes_tarefa = [
+            botao("Compilar", lambda: self.tarefa("compila")),
+            botao("Gravar (USB/DFU)", lambda: self.tarefa("grava")),
+            botao("Compilar + gravar", lambda: self.tarefa("compila", depois="grava"),
+                  principal=True),
+        ]
+        lado.addWidget(caixa("Firmware", *self.botoes_tarefa,
+                             dica("Se o console pedir: segure BOOT, aperte RESET, solte BOOT.")))
+
+        self.indicador = QLabel()
+        self.status_placa = QLabel()  # última linha "status: ..." da placa
+        self.status_placa.setWordWrap(True)
+        self.status_placa.setStyleSheet("font-size: 8pt;")
+        self._indicador(False)
+        self.botao_monitor = botao("Abrir monitor serial", self.alterna_monitor)
+        self.mostrar_vivo = QCheckBox("Mostrar 'vivo' e 'status' no console")
+        lado.addWidget(caixa("Conversa com a placa", self.indicador, self.status_placa,
+                             self.botao_monitor,
+                             botao("Foto RAW", lambda: self.foto(False)),
+                             botao("Foto com ISP da placa", lambda: self.foto(True)),
+                             botao("PING", lambda: self.envia("PING")),
+                             botao("Abrir pasta de capturas", self.abre_pasta),
+                             self.mostrar_vivo))
+
+        self.figura = Figure(figsize=(2.6, 2.0), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figura)
+        self.canvas.setMinimumHeight(180)
+        self.botao_isp = botao("Processar no ISP do PC", self.manda_para_isp)
+        self.botao_isp.setEnabled(False)
+        lado.addWidget(caixa("Última foto", self.canvas, self.botao_isp), 1)
+
+        lado_w = QWidget()
+        lado_w.setLayout(lado)
+        lado_w.setFixedWidth(290)
+        raiz.addWidget(lado_w)
+
+        direita = QVBoxLayout()
+        cabecalho = QHBoxLayout()
+        cabecalho.addWidget(QLabel("Console"))
+        cabecalho.addStretch(1)
+        cabecalho.addWidget(botao("Limpar", lambda: self.console.clear()))
+        direita.addLayout(cabecalho)
+        self.console = QPlainTextEdit()
+        self.console.setObjectName("console")
+        self.console.setReadOnly(True)
+        self.console.setFont(fonte_mono(10))
+        self.console.setMaximumBlockCount(5000)  # não cresce para sempre
+        direita.addWidget(self.console, 1)
+        linha = QHBoxLayout()
+        self.comando = QLineEdit()
+        self.comando.setPlaceholderText("Comando para a placa (BOOT, PING, FOTO, FOTOISP)")
+        self.comando.returnPressed.connect(lambda: self.envia(self.comando.text()))
+        linha.addWidget(self.comando, 1)
+        linha.addWidget(botao("Enviar", lambda: self.envia(self.comando.text())))
+        direita.addLayout(linha)
+        raiz.addLayout(direita, 1)
+
+    # ------------------------------------------------------------ console
+    def escreve(self, texto, cor=None):
+        """Acrescenta texto sem arrastar a tela: só desce sozinho se você já estava no fim."""
+        barra = self.console.verticalScrollBar()
+        estava_no_fim = barra.value() >= barra.maximum() - 3
+        posicao = barra.value()
+        cursor = QTextCursor(self.console.document())  # cursor próprio: não mexe na seleção
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        formato = QTextCharFormat()
+        formato.setForeground(QColor(cor or TEXTO))
+        cursor.insertText(texto, formato)
+        barra.setValue(barra.maximum() if estava_no_fim else posicao)
+
+    def _indicador(self, vivo, n=None):
+        if vivo:
+            self.indicador.setText(f"<span style='color:{VERDE}'>●</span> Placa conectada"
+                                   + (f"  <span style='color:{APAGADO}'>(vivo {n})</span>"
+                                      if n else ""))
+        else:
+            self.indicador.setText(f"<span style='color:{APAGADO}'>●</span> "
+                                   f"<span style='color:{APAGADO}'>sem sinal da placa</span>")
+
+    def _linha(self, linha):
+        """Uma linha completa vinda do placa.py."""
+        m = RE_VIVO.match(linha)
+        st = RE_STATUS.match(linha)
+        if st:  # estado da placa (câmera, quadros por segundo): vai para o rótulo fixo
+            texto = st.group(1)
+            cor = VERMELHO if "erro" in texto.lower() else APAGADO
+            self.status_placa.setText(f"<span style='color:{cor}'>{texto}</span>")
+        if m or st or RE_BANNER.match(linha):
+            self.ultimo_vivo = time.time()
+            if m:
+                self._indicador(True, m.group(1))
+            if not self.mostrar_vivo.isChecked():
+                return
+        baixo = linha.lower()
+        if RE_ERRO.search(baixo):
+            cor = VERMELHO
+        elif linha.startswith("ISP ") or "salvo " in baixo:
+            cor = AMARELO
+        else:
+            cor = None
+        self.escreve(linha + "\n", cor)
+
+    # ------------------------------------------------------------ processos
+    def _inicia(self, args, tipo):
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert("PYTHONUNBUFFERED", "1")
+        proc.setProcessEnvironment(env)
+        proc.setWorkingDirectory(RAIZ)
+        self.buffers[proc] = b""
+        proc.readyReadStandardOutput.connect(lambda: self._le(proc))
+        proc.finished.connect(lambda codigo, _status: self._terminou(proc, tipo, codigo))
+        proc.start(python_com_console(),
+                   ["-u", PLACA_PY, *args, "--workspace", self.workspace.text(),
+                    "--projeto", self.projeto.text(), "--pasta", CAPTURAS])
+        return proc
+
+    def _le(self, proc):
+        dados = self.buffers.get(proc, b"") + bytes(proc.readAllStandardOutput())
+        *linhas, resto = dados.replace(b"\r", b"").split(b"\n")
+        self.buffers[proc] = resto
+        for linha in linhas:
+            self._linha(linha.decode("utf-8", "replace"))
+
+    def tarefa(self, comando, depois=None):
+        if self.proc is not None:
+            QMessageBox.information(self, "Placa", "Espere a tarefa atual terminar.")
+            return
+        if comando == "grava" and self.monitor is not None:
+            self.para_monitor()  # a gravação precisa da porta COM livre
+        self.escreve(f"\n$ placa.py {comando}\n", VERDE)
+        self.janela.status(f"{comando}...")
+        self.depois = depois
+        self.proc = self._inicia([comando], comando)
+        for b in self.botoes_tarefa:
+            b.setEnabled(False)
+
+    def alterna_monitor(self):
+        if self.monitor is None:
+            self.escreve("\n$ placa.py monitor\n", VERDE)
+            self.monitor = self._inicia(["monitor"], "monitor")
+            self.botao_monitor.setText("Fechar monitor serial")
+        else:
+            self.para_monitor()
+
+    def para_monitor(self):
+        if self.monitor is not None:
+            proc, self.monitor = self.monitor, None
+            proc.kill()
+            proc.waitForFinished(2000)
+            self.botao_monitor.setText("Abrir monitor serial")
+            self.escreve("[monitor fechado]\n", VERDE)
+            self._indicador(False)
+
+    def envia(self, texto):
+        texto = texto.strip()
+        if not texto:
+            return
+        if self.monitor is None:
+            QMessageBox.information(self, "Placa", "Abra o monitor serial antes de enviar "
+                                                   "comandos.")
+            return
+        self.monitor.write((texto + "\n").encode())
+        self.escreve(f"> {texto}\n", VERDE)
+        self.comando.clear()
+
+    def foto(self, com_isp):
+        antes = set(glob.glob(os.path.join(CAPTURAS, "*")))
+        if self.monitor is not None:  # a porta já está aberta: pede pelo próprio monitor
+            self.envia("FOTOISP" if com_isp else "FOTO")
+        elif self.proc is None:
+            self.escreve(f"\n$ placa.py foto{' --isp' if com_isp else ''}\n", VERDE)
+            self.proc = self._inicia(["foto"] + (["--isp"] if com_isp else []), "foto")
+        else:
+            QMessageBox.information(self, "Placa", "Espere a tarefa atual terminar.")
+            return
+        self.espera_foto = (antes, time.time() + 15)
+        self.janela.status("Esperando a foto...")
+
+    def _terminou(self, proc, tipo, codigo):
+        resto = self.buffers.pop(proc, b"").replace(b"\r", b"")
+        if resto:
+            self._linha(resto.decode("utf-8", "replace"))
+        if tipo == "monitor":
+            if self.monitor is proc:  # caiu sozinho (placa reiniciou, cabo...)
+                self.monitor = None
+                self.botao_monitor.setText("Abrir monitor serial")
+                self._indicador(False)
+            return
+        self.proc = None
+        for b in self.botoes_tarefa:
+            b.setEnabled(True)
+        ok = codigo == 0
+        self.escreve(f"[{tipo}: {'ok' if ok else f'falhou (código {codigo})'}]\n",
+                     VERDE if ok else VERMELHO)
+        self.janela.status(f"{tipo}: {'ok' if ok else 'falhou'}")
+        if not ok:
+            self.depois = None
+        elif self.depois:
+            proximo, self.depois = self.depois, None
+            self.tarefa(proximo)
+        elif tipo == "grava":
+            QTimer.singleShot(1500, self.alterna_monitor)  # firmware novo: abre o monitor
+
+    def _tique(self):
+        if self.ultimo_vivo and time.time() - self.ultimo_vivo > 3:
+            self.ultimo_vivo = 0.0
+            self._indicador(False)
+        if not self.espera_foto:
+            return
+        antes, prazo = self.espera_foto
+        novos = sorted(set(glob.glob(os.path.join(CAPTURAS, "*"))) - antes, key=os.path.getmtime)
+        # só arquivos que já terminaram de ser gravados: parados há 0,5 s e, no caso
+        # do .raw, com o .txt de metadados (gravado depois) ao lado
+        prontos = [n for n in novos if not n.endswith(".txt")
+                   and time.time() - os.path.getmtime(n) > 0.5
+                   and (not n.endswith(".raw")
+                        or os.path.exists(os.path.splitext(n)[0] + ".txt"))]
+        if prontos:
+            self.espera_foto = None
+            try:
+                self.mostra_foto(prontos[-1])
+            except Exception as e:  # arquivo estranho: avisa em vez de sumir calado
+                self.escreve(f"[não consegui mostrar {os.path.basename(prontos[-1])}: {e}]\n",
+                             VERMELHO)
+        elif time.time() > prazo:
+            self.espera_foto = None
+            self.janela.status("A foto não chegou")
+
+    # ------------------------------------------------------------ fotos
+    def mostra_foto(self, caminho):
+        self.ultima_foto = caminho
+        self.figura.clear()
+        ax = self.figura.add_subplot(111)
+        ax.axis("off")
+        if caminho.endswith(".raw"):
+            txt = os.path.splitext(caminho)[0] + ".txt"
+            meta = isp.le_meta(txt) if os.path.exists(txt) else {"largura": 320, "altura": 240}
+            img = isp.le_raw(caminho, int(meta["largura"]), int(meta["altura"]))
+            ax.imshow(img, cmap="gray", vmin=0, vmax=255)
+            self.botao_isp.setEnabled(True)
+        else:
+            ax.imshow(matplotlib.image.imread(caminho))
+            self.botao_isp.setEnabled(False)
+        ax.set_title(os.path.basename(caminho), fontsize=8)
+        self.canvas.draw()
+        self.janela.status(f"Foto recebida: {os.path.basename(caminho)}")
+
+    def manda_para_isp(self):
+        if self.ultima_foto and self.ultima_foto.endswith(".raw"):
+            self.janela.abas.setCurrentWidget(self.janela.aba_isp)
+            self.janela.aba_isp.abre_raw(self.ultima_foto)
+
+    def abre_pasta(self):
+        os.makedirs(CAPTURAS, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(CAPTURAS))
+
+    def encerra(self):
+        for p in (self.proc, self.monitor):
+            if p is not None and p.state() != QProcess.ProcessState.NotRunning:
+                p.kill()
+                p.waitForFinished(2000)
+
+
+# ====================================================================== janela
+
+class Janela(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Câmera Digital Embarcada — ISP")
+        self.resize(1400, 820)
+        self.abas = QTabWidget()
+        self.aba_isp = AbaISP(self)
+        self.aba_placa = AbaPlaca(self)
+        self.abas.addTab(self.aba_isp, "ISP no PC")
+        self.abas.addTab(self.aba_placa, "Placa")
+        self.setCentralWidget(self.abas)
+        self.status("Pronto")
+
+    def status(self, texto):
+        self.statusBar().showMessage(texto)
+
+    def closeEvent(self, evento):
+        self.aba_placa.encerra()
+        super().closeEvent(evento)
+
+
+def main():
+    app = QApplication(sys.argv)
+    aplica_tema(app)
+    janela = Janela()
+    janela.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

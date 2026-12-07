@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+
+# Saídas geradas (podem ser recriadas)
+resultados/
+capturas/
+firmware/isp/teste/saida/
+firmware/prototipo_isp_modular/tests/resultado_*
+firmware/prototipo_isp_modular/tests/saida_*
+firmware/prototipo_isp_modular/tests/comparacao_isp.png
+firmware/prototipo_isp_modular/isp
+firmware/prototipo_isp_modular/isp.exe
+*.exe
+*.pdb
+*.o
+
+# STM32CubeIDE: metadados do workspace e saídas de build
+stm32cubeide/.metadata/
+stm32cubeide/**/Debug/
+stm32cubeide/**/Release/
+*.launch
+
+# Repositório da WeAct (734 MB): baixar de https://github.com/WeActStudio/MiniSTM32H7xx
+terceiros/MiniSTM32H7xx/
+
+# Capturas da placa (cenas RAW) ficam fora do git; versione só as que forem para o relatório
+cena_*.raw
+cena_*_ref.bmp
+
+# Cópias de segurança que o CubeIDE cria a cada "Generate Code"
+stm32cubeide/**/Backup/
