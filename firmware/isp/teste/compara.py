@@ -156,7 +156,7 @@ def confere_equalizacao(prefixo, h, w, etapas_py, info_c):
     return dif_curva <= TOL_LINEAR and dif_idx.max() <= TOL_INDICE and aplicada
 
 
-def roda_caso(raw, padrao, wb, gama=2.2, nivel_preto=None, contraste="esticamento",
+def roda_caso(raw, padrao, wb, gama=isp.GAMA_PADRAO, nivel_preto=None, contraste="esticamento",
               nome="caso"):
     h, w = raw.shape
     entrada = os.path.join(PASTA_SAIDA, f"{nome}.raw")
@@ -259,8 +259,8 @@ def main():
             raw = raw_sintetico(padrao)
             for wb in ("grayworld", "whitepatch"):
                 resultados.append(roda_caso(raw, padrao, wb, nome=f"sint_{padrao}_{wb}"))
-        # nível de preto fixo e outro gama, para exercitar os outros caminhos
-        resultados.append(roda_caso(raw_sintetico("BGGR"), "BGGR", "grayworld", gama=1.8,
+        # nível de preto fixo e outro gama (o 2,2 de antes), para exercitar os outros caminhos
+        resultados.append(roda_caso(raw_sintetico("BGGR"), "BGGR", "grayworld", gama=2.2,
                                     nivel_preto=10.0, nome="sint_preto_fixo"))
         # equalização de histograma no lugar do esticamento
         for wb in ("grayworld", "whitepatch"):

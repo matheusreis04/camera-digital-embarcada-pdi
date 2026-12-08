@@ -9,9 +9,14 @@ com histogramas, os parâmetros calculados e a diferença C x Python.
 Aba "Placa": compilar, gravar (DFU), monitor serial e fotos. Por baixo roda
 ferramentas/placa.py com QProcess, sem abrir janelas de console.
 
+Aba "Câmera": a tela da câmera simulada no PC. A placa manda o framebuffer (o mesmo
+que vai para a LCD) pelo USB, e os botões daqui (K1, e o encoder com botão que ainda
+não temos) vão para a placa como comandos K1/ESQ/DIR/OK.
+
 Precisa de: PyQt6, numpy, matplotlib, pyserial (aba Placa) e gcc (comparação com o C).
 """
 
+import base64
 import glob
 import os
 import re
@@ -19,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 import matplotlib
 import numpy as np
@@ -28,15 +34,16 @@ import matplotlib.image  # noqa: E402
 from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,  # noqa: E402
                                                NavigationToolbar2QT)
 from matplotlib.figure import Figure  # noqa: E402
-from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QTimer, QUrl  # noqa: E402
+from PyQt6.QtCore import (QObject, QProcess, QProcessEnvironment, QRect, Qt,  # noqa: E402
+                          QTimer, QUrl)
 from PyQt6.QtCore import pyqtSignal  # noqa: E402
-from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QPalette,  # noqa: E402
-                         QTextCharFormat, QTextCursor)
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,  # noqa: E402
+from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QImage, QKeySequence,  # noqa: E402
+                         QPainter, QPalette, QShortcut, QTextCharFormat, QTextCursor)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDial,  # noqa: E402
                              QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
                              QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
-                             QMessageBox, QPlainTextEdit, QPushButton, QTabWidget,
-                             QVBoxLayout, QWidget)
+                             QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                             QTabWidget, QVBoxLayout, QWidget)
 
 RAIZ = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 for sub in ("pc", os.path.join("firmware", "isp", "teste"), "ferramentas"):
@@ -205,7 +212,7 @@ class AbaISP(QWidget):
         self.gama = QDoubleSpinBox()
         self.gama.setRange(0.5, 5.0)
         self.gama.setSingleStep(0.1)
-        self.gama.setValue(2.2)
+        self.gama.setValue(isp.GAMA_PADRAO)
         self.preto = QLineEdit("auto")
         self.preto.setToolTip('"auto" estima pelo percentil 0,1 %; ou um número de 0 a 254')
         self.comparar_c = QCheckBox("Comparar com o ISP em C")
@@ -457,7 +464,7 @@ class AbaISP(QWidget):
 
 # Mensagens periódicas do firmware: viram o indicador de "placa viva", não poluem o console.
 RE_VIVO = re.compile(r"^vivo (\d+)\s*$")
-RE_BANNER = re.compile(r"^Camera PDI - firmware")
+RE_BANNER = re.compile(r"^Camera PDI[ .-]")
 RE_STATUS = re.compile(r"^status: (.*)$")
 # Linhas pintadas de vermelho. "0 errors, 0 warnings" do build NÃO conta.
 RE_ERRO = re.compile(r"falh|\berro\b|error:|\b[1-9]\d* errors?\b|não (consegui|achei)"
@@ -555,7 +562,8 @@ class AbaPlaca(QWidget):
         direita.addWidget(self.console, 1)
         linha = QHBoxLayout()
         self.comando = QLineEdit()
-        self.comando.setPlaceholderText("Comando para a placa (BOOT, PING, FOTO, FOTOISP)")
+        self.comando.setPlaceholderText("Comando para a placa (FOTO, FOTOISP, LISTA, SLOT n, "
+                                        "K1, ESQ, DIR, OK, PING, BOOT)")
         self.comando.returnPressed.connect(lambda: self.envia(self.comando.text()))
         linha.addWidget(self.comando, 1)
         linha.addWidget(botao("Enviar", lambda: self.envia(self.comando.text())))
@@ -586,6 +594,10 @@ class AbaPlaca(QWidget):
 
     def _linha(self, linha):
         """Uma linha completa vinda do placa.py."""
+        if linha.startswith("@@TELA "):  # quadro da tela da câmera (monitor --tela)
+            self.ultimo_vivo = time.time()
+            self.janela.aba_camera.recebe_quadro(linha)
+            return
         m = RE_VIVO.match(linha)
         st = RE_STATUS.match(linha)
         if st:  # estado da placa (câmera, quadros por segundo): vai para o rótulo fixo
@@ -606,6 +618,7 @@ class AbaPlaca(QWidget):
         else:
             cor = None
         self.escreve(linha + "\n", cor)
+        self.janela.aba_camera.mensagem(linha, cor)
 
     # ------------------------------------------------------------ processos
     def _inicia(self, args, tipo):
@@ -647,7 +660,7 @@ class AbaPlaca(QWidget):
     def alterna_monitor(self):
         if self.monitor is None:
             self.escreve("\n$ placa.py monitor\n", VERDE)
-            self.monitor = self._inicia(["monitor"], "monitor")
+            self.monitor = self._inicia(["monitor", "--tela"], "monitor")
             self.botao_monitor.setText("Fechar monitor serial")
         else:
             self.para_monitor()
@@ -661,7 +674,7 @@ class AbaPlaca(QWidget):
             self.escreve("[monitor fechado]\n", VERDE)
             self._indicador(False)
 
-    def envia(self, texto):
+    def envia(self, texto, eco=True):
         texto = texto.strip()
         if not texto:
             return
@@ -670,8 +683,18 @@ class AbaPlaca(QWidget):
                                                    "comandos.")
             return
         self.monitor.write((texto + "\n").encode())
-        self.escreve(f"> {texto}\n", VERDE)
+        if eco:
+            self.escreve(f"> {texto}\n", VERDE)
         self.comando.clear()
+
+    def pede_foto(self, comando):
+        """Manda um comando que devolve uma imagem (ex.: SLOT 3) e mostra quando chegar."""
+        if self.monitor is None:
+            QMessageBox.information(self, "Placa", "Conecte à placa (monitor serial) antes.")
+            return
+        self.espera_foto = (set(glob.glob(os.path.join(CAPTURAS, "*"))), time.time() + 15)
+        self.envia(comando)
+        self.janela.status("Esperando a foto...")
 
     def foto(self, com_isp):
         antes = set(glob.glob(os.path.join(CAPTURAS, "*")))
@@ -771,6 +794,277 @@ class AbaPlaca(QWidget):
                 p.waitForFinished(2000)
 
 
+# ====================================================================== aba Câmera
+
+TELA_L, TELA_A = 160, 128  # framebuffer da câmera (firmware/gui/gui.h): a LCD de 1,8" deitada
+
+
+class Visor(QWidget):
+    """O framebuffer da câmera ampliado, com os pixels nítidos, numa "carcaça" escura.
+    A rodinha do mouse sobre ele gira o encoder."""
+    girou = pyqtSignal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.imagem = None
+        self.zoom = 3
+        self.aviso = "Sem imagem.\nConecte à placa (botão ao lado)."
+        self._tamanho()
+
+    def _tamanho(self):
+        self.setFixedSize(TELA_L * self.zoom + 40, TELA_A * self.zoom + 40)
+
+    def muda_zoom(self, zoom):
+        self.zoom = zoom
+        self._tamanho()
+        self.update()
+
+    def mostra(self, imagem):
+        self.imagem = imagem
+        self.update()
+
+    def paintEvent(self, _evento):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QColor(BORDA))
+        p.setBrush(QColor("#0d0e10"))
+        p.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 16, 16)
+        alvo = QRect(20, 20, TELA_L * self.zoom, TELA_A * self.zoom)
+        if self.imagem is None:
+            p.fillRect(alvo, QColor("#000000"))
+            p.setPen(QColor(APAGADO))
+            p.drawText(alvo, Qt.AlignmentFlag.AlignCenter, self.aviso)
+        else:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)  # pixels nítidos
+            p.drawImage(alvo, self.imagem)
+
+    def wheelEvent(self, evento):
+        d = evento.angleDelta().y()
+        if d:
+            self.girou.emit(1 if d < 0 else -1)  # rolar para baixo = girar no sentido horário
+
+
+class Knob(QDial):
+    """Encoder rotativo com botão (ainda não temos o de verdade): cada passo vira ESQ/DIR."""
+    passo = pyqtSignal(int)
+    PASSOS = 20  # passos por volta
+
+    def __init__(self):
+        super().__init__()
+        self.setRange(0, self.PASSOS - 1)
+        self.setWrapping(True)
+        self.setNotchesVisible(True)
+        self.setFixedSize(96, 96)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip("Gire (arrastando ou com a rodinha do mouse): ESQ/DIR")
+        self._ultimo = 0
+        self.valueChanged.connect(self._mudou)
+
+    def _mudou(self, valor):
+        d = (valor - self._ultimo) % self.PASSOS
+        if d > self.PASSOS // 2:
+            d -= self.PASSOS
+        self._ultimo = valor
+        for _ in range(min(abs(d), 5)):  # arrasto rápido: no máximo 5 passos de uma vez
+            self.passo.emit(1 if d > 0 else -1)
+
+    def wheelEvent(self, evento):  # um passo por "clique" da rodinha (o padrão seria 3)
+        d = evento.angleDelta().y()
+        if d:
+            self.setValue((self.value() + (1 if d < 0 else -1)) % self.PASSOS)
+
+
+class AbaCamera(QWidget):
+    def __init__(self, janela):
+        super().__init__()
+        self.janela = janela
+        self.quadros = []  # horários dos últimos quadros (para os quadros/s)
+        self._monta()
+        self.relogio = QTimer(self)
+        self.relogio.timeout.connect(self._tique)
+        self.relogio.start(500)
+
+    @property
+    def placa(self):
+        return self.janela.aba_placa
+
+    def _monta(self):
+        raiz = QHBoxLayout(self)
+
+        # ---- a câmera: visor + controles
+        centro = QVBoxLayout()
+        centro.addStretch(1)
+        self.visor = Visor()
+        self.visor.girou.connect(self.gira)
+        centro.addWidget(self.visor, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        controles = QHBoxLayout()
+        controles.addStretch(1)
+        esq = self._botao_tecla("◀", "ESQ")
+        dir_ = self._botao_tecla("▶", "DIR")
+        for b in (esq, dir_):
+            b.setFixedSize(44, 44)
+            b.setStyleSheet("font-size: 14pt; padding: 0;")
+        self.knob = Knob()
+        self.knob.passo.connect(self.gira)
+        ok = self._botao_tecla("Apertar\n(OK)", "OK")
+        k1 = self._botao_tecla("K1\nfoto", "K1", principal=True)
+        k1.setFixedSize(84, 84)
+        k1.setStyleSheet("border-radius: 42px; font-size: 12pt;")
+        for w in (esq, self.knob, dir_):
+            controles.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
+        controles.addSpacing(8)
+        controles.addWidget(ok, 0, Qt.AlignmentFlag.AlignVCenter)
+        controles.addSpacing(30)
+        controles.addWidget(k1, 0, Qt.AlignmentFlag.AlignVCenter)
+        controles.addStretch(1)
+        centro.addSpacing(10)
+        centro.addLayout(controles)
+        self.ultima_tecla = QLabel(" ")
+        self.ultima_tecla.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ultima_tecla.setStyleSheet(f"color: {APAGADO};")
+        centro.addWidget(self.ultima_tecla)
+        atalhos = dica("Teclado: Espaço = K1 · ← → = girar · Enter = apertar o knob. "
+                       "A rodinha do mouse sobre a tela também gira.")
+        atalhos.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        centro.addWidget(atalhos)
+        centro.addStretch(1)
+        raiz.addLayout(centro, 1)
+
+        # ---- painel lateral
+        lado = QVBoxLayout()
+        self.estado = QLabel()
+        self.estado.setWordWrap(True)
+        self.botao_conectar = botao("Conectar à placa", self.conecta, principal=True)
+        lado.addWidget(caixa("Conexão", self.estado, self.botao_conectar,
+                             dica("Usa o mesmo monitor serial da aba Placa (uma porta COM "
+                                  "só pode ser aberta por um programa).")))
+
+        self.slot = QSpinBox()
+        self.slot.setRange(0, 255)
+        self.slot.setPrefix("slot ")
+        linha_slot = QHBoxLayout()
+        linha_slot.addWidget(self.slot, 1)
+        linha_slot.addWidget(botao("Baixar", lambda: self.placa.pede_foto(
+            f"SLOT {self.slot.value()}")))
+        slot_w = QWidget()
+        slot_w.setLayout(linha_slot)
+        slot_w.layout().setContentsMargins(0, 0, 0, 0)
+        lado.addWidget(caixa(
+            "Cartão SD da placa",
+            botao("Listar fotos (LISTA)", lambda: self.placa.envia("LISTA")),
+            botao("Baixar a foto da galeria / a última", lambda: self.placa.pede_foto("SLOT")),
+            slot_w,
+            dica("A foto vem pelo USB e vai para capturas/ (aparece na aba Placa).")))
+
+        self.zoom = QComboBox()
+        self.zoom.addItems(["2x", "3x", "4x"])
+        self.zoom.setCurrentIndex(1)
+        self.zoom.currentIndexChanged.connect(lambda i: self.visor.muda_zoom(i + 2))
+        lado.addWidget(caixa("Tela", self.zoom,
+                             botao("Salvar a tela como PNG", self.salva_png)))
+
+        self.log = QPlainTextEdit()
+        self.log.setObjectName("console")
+        self.log.setReadOnly(True)
+        self.log.setFont(fonte_mono(9))
+        self.log.setMaximumBlockCount(500)
+        lado.addWidget(caixa("Mensagens da placa", self.log), 1)
+
+        lado_w = QWidget()
+        lado_w.setLayout(lado)
+        lado_w.setFixedWidth(320)
+        raiz.addWidget(lado_w)
+
+        # atalhos de teclado (só com esta aba aberta)
+        for tecla, acao in ((Qt.Key.Key_Space, lambda: self.tecla("K1")),
+                            (Qt.Key.Key_Left, lambda: self.gira(-1)),
+                            (Qt.Key.Key_Right, lambda: self.gira(1)),
+                            (Qt.Key.Key_Return, lambda: self.tecla("OK")),
+                            (Qt.Key.Key_Enter, lambda: self.tecla("OK"))):
+            atalho = QShortcut(QKeySequence(tecla), self)
+            atalho.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            atalho.activated.connect(acao)
+        self._atualiza_estado()
+
+    def _botao_tecla(self, texto, comando, principal=False):
+        b = botao(texto, lambda: self.tecla(comando), principal)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # o Espaço é do K1, não do botão com foco
+        b.setMinimumHeight(44)
+        return b
+
+    # ------------------------------------------------------------ botões -> placa
+    def tecla(self, comando):
+        if self.placa.monitor is None:
+            self.janela.status("Conecte à placa para usar os botões.")
+            return
+        self.placa.envia(comando, eco=False)
+        nomes = {"K1": "K1 (foto)", "OK": "apertou o knob", "ESQ": "girou ◀", "DIR": "girou ▶"}
+        self.ultima_tecla.setText(f"→ {nomes.get(comando, comando)}")
+
+    def gira(self, passo):
+        self.tecla("DIR" if passo > 0 else "ESQ")
+
+    def conecta(self):
+        self.placa.alterna_monitor()
+        self._atualiza_estado()
+
+    # ------------------------------------------------------------ placa -> tela
+    def recebe_quadro(self, linha):
+        try:
+            _, w, h, dados = linha.split(" ", 3)
+            w, h = int(w), int(h)
+            pixels = zlib.decompress(base64.b64decode(dados))
+            if len(pixels) != w * h * 2:
+                return
+        except (ValueError, zlib.error):
+            return
+        # RGB565 little-endian = QImage.Format_RGB16 no PC (x86 também é little-endian)
+        self.visor.mostra(QImage(pixels, w, h, 2 * w, QImage.Format.Format_RGB16).copy())
+        agora = time.time()
+        self.quadros = [t for t in self.quadros if agora - t < 2.0] + [agora]
+
+    def mensagem(self, linha, cor=None):
+        cursor = QTextCursor(self.log.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        formato = QTextCharFormat()
+        formato.setForeground(QColor(cor or TEXTO))
+        cursor.insertText(linha + "\n", formato)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def salva_png(self):
+        if self.visor.imagem is None:
+            QMessageBox.information(self, "Tela", "Ainda não chegou nenhuma tela da placa.")
+            return
+        os.makedirs(CAPTURAS, exist_ok=True)
+        i = 0
+        while os.path.exists(os.path.join(CAPTURAS, f"tela_{i:02d}.png")):
+            i += 1
+        nome = os.path.join(CAPTURAS, f"tela_{i:02d}.png")
+        self.visor.imagem.scaled(TELA_L * 4, TELA_A * 4,
+                                 Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.FastTransformation).save(nome)
+        self.janela.status(f"Tela salva em {nome}")
+
+    # ------------------------------------------------------------ estado
+    def _atualiza_estado(self):
+        conectado = self.placa.monitor is not None
+        self.botao_conectar.setText("Desconectar" if conectado else "Conectar à placa")
+        if not conectado:
+            texto, cor = "desconectado", APAGADO
+        elif not self.quadros:
+            texto, cor = "conectado, esperando a tela...", AMARELO
+        else:
+            fps = len(self.quadros) / 2.0
+            texto, cor = f"conectado · tela a {fps:.0f} quadros/s", VERDE
+        self.estado.setText(f"<span style='color:{cor}'>●</span> {texto}")
+
+    def _tique(self):
+        agora = time.time()
+        self.quadros = [t for t in self.quadros if agora - t < 2.0]
+        self._atualiza_estado()
+
+
 # ====================================================================== janela
 
 class Janela(QMainWindow):
@@ -781,8 +1075,10 @@ class Janela(QMainWindow):
         self.abas = QTabWidget()
         self.aba_isp = AbaISP(self)
         self.aba_placa = AbaPlaca(self)
+        self.aba_camera = AbaCamera(self)
         self.abas.addTab(self.aba_isp, "ISP no PC")
         self.abas.addTab(self.aba_placa, "Placa")
+        self.abas.addTab(self.aba_camera, "Câmera (tela simulada)")
         self.setCentralWidget(self.abas)
         self.status("Pronto")
 
