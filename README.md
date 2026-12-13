@@ -66,3 +66,7 @@ Use `py`, não `python`: neste PC o `python` pode abrir o Python do MSYS2, que n
 - STM32CubeIDE e STM32CubeProgrammer para o firmware. A gravação é pelo USB-C (DFU), sem ST-Link.
 - O repositório da WeAct não vai para o git: baixe de
   https://github.com/WeActStudio/MiniSTM32H7xx e coloque em `terceiros/MiniSTM32H7xx/`.
+
+## Status
+
+Fase 3 em andamento (branch `fase3-sd-gui-tela`): cartão SD, sistema de arquivos de slots, GUI e tela simulada.
