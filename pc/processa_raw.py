@@ -129,7 +129,7 @@ def main():
     ap.add_argument("--preto", type=float, default=None,
                     help="nível de preto fixo (0-255); sem isso, estima sozinho")
     ap.add_argument("--wb", default="grayworld", choices=("grayworld", "whitepatch"))
-    ap.add_argument("--gama", type=float, default=2.2)
+    ap.add_argument("--gama", type=float, default=isp.GAMA_PADRAO)
     ap.add_argument("--contraste", default="esticamento", choices=("esticamento", "equalizacao"))
     ap.add_argument("--testar-padroes", action="store_true")
     args = ap.parse_args()

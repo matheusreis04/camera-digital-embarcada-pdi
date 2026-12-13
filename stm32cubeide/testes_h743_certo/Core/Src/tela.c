@@ -33,12 +33,25 @@
 #define GMCTRP1 0xE0
 #define GMCTRN1 0xE1
 
+#if TELA_MODELO == TELA_180
+/* 1,8" 128x160 (NÃO TESTADA). Paisagem: MY|MV (0xA0) + BGR (0x08), como o
+ * setRotation(1) da Adafruit para o painel "red tab". Se R e B saírem trocados,
+ * use 0xA0; de cabeça para baixo, 0x68. Painel TN: sem inversão de cores. Alguns
+ * módulos ("green tab") precisam de deslocamento 1/2 ou 2/1. */
+#define MADCTL_VALOR 0xA8
+#define DESLOC_X 0
+#define DESLOC_Y 0
+#define INVERTE_CORES 0
+#else
 /* Paisagem girada 180° (MY|MV = 0xA0) + ordem BGR do painel (0x08). Se a imagem
  * aparecer espelhada ou de cabeça para baixo, é este valor que muda. */
 #define MADCTL_VALOR 0xA8
 /* O painel de 80x160 fica dentro da memória de 132x162 do ST7735: deslocamento. */
 #define DESLOC_X 1
 #define DESLOC_Y 26
+#define INVERTE_CORES 1 /* painel IPS: cores invertidas por padrão */
+#endif
+#define INVOFF 0x20
 
 #define TIMEOUT_SPI 100u
 
@@ -109,7 +122,7 @@ void tela_inicia(void)
     comando(PWCTR5, pw5, 2);
     v = 0x0E;
     comando(VMCTR1, &v, 1);
-    comando(INVON, 0, 0); /* painel IPS: cores invertidas por padrão */
+    comando(INVERTE_CORES ? INVON : INVOFF, 0, 0);
     v = 0x05;
     comando(COLMOD, &v, 1); /* 16 bits por pixel (RGB565) */
     comando(GMCTRP1, gama_p, 16); /* curva de gama do painel */

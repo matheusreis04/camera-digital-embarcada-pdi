@@ -135,13 +135,21 @@ def equalizacao_histograma(rgb):
     return curva[idx], curva
 
 
-def gama_lut(gama=2.2):
+# Gama padrão do projeto (o mesmo ISP_GAMA_PADRAO de firmware/isp/isp.h). Era 2,2 (o do
+# sRGB), mas com o esticamento de contraste p1/p99 as fotos do OV7725 saíam claras e
+# "leitosas": os tons médios lineares ficam em 0,3-0,45 e o 2,2 os levava a 0,65-0,75.
+# Com 1,6 o rosto e os objetos ficam com cor e a parede continua branca (comparado nos
+# RAW cena_13 a cena_17, 2026-12-07).
+GAMA_PADRAO = 1.6
+
+
+def gama_lut(gama=GAMA_PADRAO):
     """Tabela de 256 entradas: saída = entrada^(1/gama). É assim que o MCU vai fazer."""
     x = np.arange(256, dtype=np.float32) / 255.0
     return np.round(255.0 * x ** (1.0 / gama)).astype(np.uint8)
 
 
-def aplica_gama(rgb, gama=2.2):
+def aplica_gama(rgb, gama=GAMA_PADRAO):
     """Converte para 8 bits e aplica a correção de gama pela LUT."""
     lut = gama_lut(gama)
     return lut[np.round(np.clip(rgb, 0, 1) * 255).astype(np.uint8)]
@@ -149,7 +157,7 @@ def aplica_gama(rgb, gama=2.2):
 
 # ---------------------------------------------------------------- pipeline
 
-def pipeline(raw, padrao="BGGR", nivel_preto=None, wb="grayworld", gama=2.2,
+def pipeline(raw, padrao="BGGR", nivel_preto=None, wb="grayworld", gama=GAMA_PADRAO,
              contraste="esticamento"):
     """Executa o ISP completo e devolve a imagem final (uint8) e as intermediárias.
 

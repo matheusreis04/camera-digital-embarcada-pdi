@@ -365,7 +365,7 @@ isp_config_t isp_config_padrao(void)
     cfg.nivel_preto = -1.0f;
     cfg.wb = ISP_WB_GRAY_WORLD;
     cfg.contraste = ISP_CONTRASTE_ESTICAMENTO;
-    cfg.gama = 2.2f;
+    cfg.gama = ISP_GAMA_PADRAO;
     return cfg;
 }
 

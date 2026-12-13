@@ -11,6 +11,8 @@ extern USBD_HandleTypeDef hUsbDeviceFS; /* criado pelo CubeIDE em usb_device.c *
 #define PEDACO 1000u               /* bytes por chamada de CDC_Transmit_FS */
 #define TIMEOUT_MS 200u          /* texto (printf): se o PC não lê, desiste rápido */
 #define TIMEOUT_IMAGEM_MS 2000u  /* imagem: cortar no meio estraga o quadro inteiro */
+#define TELA_VALIDADE_MS 3000u   /* sem "TELA" do PC por este tempo: para de espelhar */
+#define N_TECLAS 16u             /* fila de botões simulados (potência de 2) */
 
 /* Sobrevive ao NVIC_SystemReset() porque o startup não zera a seção .noinit.
  * Fica na DTCM, cujo ECC é de 32 bits: escrever a palavra inteira basta para
@@ -18,8 +20,15 @@ extern USBD_HandleTypeDef hUsbDeviceFS; /* criado pelo CubeIDE em usb_device.c *
 static uint32_t pedido_boot __attribute__((section(".noinit")));
 
 static volatile usb_cmd_t cmd_pendente = USB_CMD_NENHUM;
+static volatile int cmd_arg = -1;
 static char linha[16];
 static uint32_t n_linha = 0;
+
+/* Fila de botões: a interrupção do USB põe, o laço principal tira. */
+static volatile uint8_t teclas[N_TECLAS];
+static volatile uint32_t tecla_poe = 0, tecla_tira = 0;
+static volatile uint32_t tela_ate = 0; /* HAL_GetTick() até quando espelhar a tela */
+static volatile int tela_pedida = 0;
 
 /* ================================================================ bootloader */
 
@@ -65,8 +74,54 @@ static int igual(const char *a, const char *b)
     return *a == *b;
 }
 
+/* Se a linha começa com o comando (seguido de espaço ou fim), devolve o resto. */
+static const char *comeca(const char *s, const char *cmd)
+{
+    while (*cmd != '\0') {
+        if (*s++ != *cmd++) {
+            return 0;
+        }
+    }
+    if (*s == '\0') {
+        return s;
+    }
+    if (*s != ' ') {
+        return 0;
+    }
+    while (*s == ' ') {
+        s++;
+    }
+    return s;
+}
+
+/* Número decimal; -1 se vazio ou inválido. */
+static int numero(const char *s)
+{
+    int v = 0;
+    if (*s == '\0') {
+        return -1;
+    }
+    for (; *s != '\0'; s++) {
+        if (*s < '0' || *s > '9' || v > 100000) {
+            return -1;
+        }
+        v = v * 10 + (*s - '0');
+    }
+    return v;
+}
+
+static void poe_tecla(usb_tecla_t t)
+{
+    if (tecla_poe - tecla_tira < N_TECLAS) { /* fila cheia: descarta */
+        teclas[tecla_poe % N_TECLAS] = (uint8_t)t;
+        tecla_poe++;
+    }
+}
+
 static void executa_linha(void)
 {
+    const char *resto;
+
     if (igual(linha, "BOOT")) {
         /* Tratado aqui mesmo, na interrupção: funciona até com o laço
          * principal ocupado num ISP demorado. */
@@ -78,6 +133,22 @@ static void executa_linha(void)
         cmd_pendente = USB_CMD_FOTO_RAW;
     } else if (igual(linha, "FOTOISP")) {
         cmd_pendente = USB_CMD_FOTO_ISP;
+    } else if (igual(linha, "LISTA")) {
+        cmd_pendente = USB_CMD_LISTA;
+    } else if ((resto = comeca(linha, "SLOT")) != 0) {
+        cmd_arg = numero(resto);
+        cmd_pendente = USB_CMD_SLOT;
+    } else if ((resto = comeca(linha, "TELA")) != 0) {
+        tela_pedida = !igual(resto, "0");
+        tela_ate = HAL_GetTick() + TELA_VALIDADE_MS;
+    } else if (igual(linha, "K1")) {
+        poe_tecla(USB_TECLA_K1);
+    } else if (igual(linha, "ESQ")) {
+        poe_tecla(USB_TECLA_ESQ);
+    } else if (igual(linha, "DIR")) {
+        poe_tecla(USB_TECLA_DIR);
+    } else if (igual(linha, "OK")) {
+        poe_tecla(USB_TECLA_OK);
     }
 }
 
@@ -98,11 +169,30 @@ void usb_link_recebe(const uint8_t *buf, uint32_t len)
     }
 }
 
-usb_cmd_t usb_link_comando(void)
+usb_cmd_t usb_link_comando(int *arg)
 {
     usb_cmd_t c = cmd_pendente;
+    if (arg != 0) {
+        *arg = cmd_arg;
+    }
     cmd_pendente = USB_CMD_NENHUM;
     return c;
+}
+
+usb_tecla_t usb_link_tecla(void)
+{
+    usb_tecla_t t;
+    if (tecla_tira == tecla_poe) {
+        return USB_TECLA_NENHUMA;
+    }
+    t = (usb_tecla_t)teclas[tecla_tira % N_TECLAS];
+    tecla_tira++;
+    return t;
+}
+
+int usb_link_tela_ativa(void)
+{
+    return tela_pedida && (int32_t)(tela_ate - HAL_GetTick()) > 0;
 }
 
 /* ================================================================ envio */
@@ -194,15 +284,31 @@ static void poe_u32(uint8_t *p, uint32_t v)
     poe_u16(p + 2, v >> 16);
 }
 
-int usb_link_envia_imagem(const img_t *img)
+/* Quadro binário: mágico de 5 bytes ("@@IMG" ou "@@TLA") + cabeçalho + pixels. */
+static int envia_quadro(const char *magico, const img_t *img)
 {
-    uint8_t cab[18] = {'@', '@', 'I', 'M', 'G'};
+    uint8_t cab[18];
     uint32_t n = isp_tamanho(img->w, img->h, (isp_fmt_t)img->fmt);
+    int i;
 
+    for (i = 0; i < 5; i++) {
+        cab[i] = (uint8_t)magico[i];
+    }
     poe_u16(cab + 5, img->w);
     poe_u16(cab + 7, img->h);
     cab[9] = img->fmt;
     poe_u32(cab + 10, n);
     poe_u32(cab + 14, usb_link_crc32(img->data, n));
     return envia(cab, sizeof cab, TIMEOUT_IMAGEM_MS) && envia(img->data, n, TIMEOUT_IMAGEM_MS);
+}
+
+int usb_link_envia_imagem(const img_t *img)
+{
+    return envia_quadro("@@IMG", img);
+}
+
+int usb_link_envia_tela(const uint16_t *fb, uint16_t w, uint16_t h)
+{
+    img_t img = {w, h, ISP_FMT_RGB565, (uint8_t *)fb};
+    return envia_quadro("@@TLA", &img);
 }

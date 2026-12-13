@@ -21,6 +21,7 @@
 #include "dcmi.h"
 #include "dma.h"
 #include "i2c.h"
+#include "sdmmc.h"
 #include "spi.h"
 #include "usb_device.h"
 #include "gpio.h"

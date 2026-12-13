@@ -4,6 +4,7 @@ Uso:
     python ferramentas/placa.py compila     # build do projeto no CubeIDE (sem abrir a janela)
     python ferramentas/placa.py grava       # grava o .bin por DFU
     python ferramentas/placa.py monitor     # mostra o printf da placa; o que você digitar é enviado
+    python ferramentas/placa.py monitor --tela  # idem + recebe a tela (usado pela interface.py)
     python ferramentas/placa.py foto        # pede uma captura RAW e salva cena_XX.raw/.txt
     python ferramentas/placa.py foto --isp  # pede a imagem já processada e salva PNG
     python ferramentas/placa.py tudo        # compila + grava + monitor
@@ -19,6 +20,7 @@ Precisa de: pyserial (pip install pyserial), numpy e matplotlib (só para salvar
 """
 
 import argparse
+import base64
 import glob
 import os
 import re
@@ -48,7 +50,9 @@ PROGRAMMER = [r"C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgramme
 SEM_JANELA = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 VID_ST, PID_CDC = 0x0483, 0x5740  # VID/PID padrão do USB CDC gerado pelo CubeMX
-MAGICO = b"@@IMG"
+MAGICO = b"@@IMG"  # foto
+MAGICO_TELA = b"@@TLA"  # framebuffer da tela (tela simulada no PC)
+MAGICOS = {MAGICO: "imagem", MAGICO_TELA: "tela"}  # mesmo tamanho e mesmo cabeçalho
 CABECALHO = struct.Struct("<HHBII")  # w, h, fmt, n, crc32 (ver usb_link.h)
 FMT_BAYER8, FMT_RGB16, FMT_RGB888, FMT_RGB565 = range(4)  # isp_fmt_t
 
@@ -180,17 +184,19 @@ def abre_serial(porta):
 
 
 class Leitor:
-    """Separa o texto (printf) dos quadros de imagem que chegam misturados."""
+    """Separa o texto (printf) dos quadros binários ("@@IMG" fotos, "@@TLA" tela) que
+    chegam misturados."""
 
     def __init__(self, ser):
         self.ser = ser
         self.buf = b""
 
     def proximo(self, timeout=None):
-        """Devolve ('texto', str), ('imagem', dict) ou None se der timeout."""
+        """Devolve ('texto', str), ('imagem', dict), ('tela', dict) ou None se der timeout."""
         fim = None if timeout is None else time.time() + timeout
         while True:
-            i = self.buf.find(MAGICO)
+            achados = [j for j in (self.buf.find(m) for m in MAGICOS) if j >= 0]
+            i = min(achados) if achados else -1
             if i > 0:  # texto antes de um quadro
                 texto, self.buf = self.buf[:i], self.buf[i:]
                 return "texto", texto.decode("utf-8", "replace").replace("\r", "")  # o \r\n da placa vira \n
@@ -199,9 +205,9 @@ class Leitor:
                 if item is not None:
                     return item
             else:
-                # devolve o texto, mas guarda o final se ele puder ser o começo de "@@IMG"
+                # devolve o texto, mas guarda o final se ele puder ser o começo de um quadro
                 guarda = next((k for k in range(len(MAGICO) - 1, 0, -1)
-                               if self.buf.endswith(MAGICO[:k])), 0)
+                               if any(self.buf.endswith(m[:k]) for m in MAGICOS)), 0)
                 corte = len(self.buf) - guarda
                 if corte > 0:
                     texto, self.buf = self.buf[:corte], self.buf[corte:]
@@ -211,8 +217,9 @@ class Leitor:
             self.buf += self.ser.read(4096)
 
     def _quadro(self, fim):
-        """Lê um quadro de imagem. Devolve ('imagem', dict), ('texto', aviso) se a imagem
+        """Lê um quadro. Devolve ('imagem' ou 'tela', dict), ('texto', aviso) se a imagem
         veio incompleta, ou None (timeout de quem chamou / cabeçalho inválido)."""
+        tipo = MAGICOS[self.buf[:len(MAGICO)]]
         tam_cab = len(MAGICO) + CABECALHO.size
         while len(self.buf) < tam_cab:
             if fim is not None and time.time() > fim:
@@ -234,8 +241,18 @@ class Leitor:
                                  f"{n} bytes; descartada]\n")
             self.buf += self.ser.read(65536)
         dados, self.buf = self.buf[tam_cab:tam_cab + n], self.buf[tam_cab + n:]
-        return ("imagem", {"w": w, "h": h, "fmt": fmt, "dados": dados,
-                           "crc_ok": zlib.crc32(dados) == crc})
+        crc_ok = zlib.crc32(dados) == crc
+        if not crc_ok:
+            # Quadro cortado (a placa desistiu no meio: o PC ficou > 2 s sem ler)? Então o
+            # próximo quadro começou dentro destes "pixels": devolve-o ao buffer para não
+            # perder o sincronismo (senão os pixels seguintes viram lixo no console).
+            achados = [j for j in (dados.find(m) for m in MAGICOS) if j >= 0]
+            if achados:
+                j = min(achados)
+                self.buf = dados[j:] + self.buf
+                return ("texto", f"[aviso: quadro {w}x{h} cortado ({j} de {n} bytes); "
+                                 "descartado]\n")
+        return (tipo, {"w": w, "h": h, "fmt": fmt, "dados": dados, "crc_ok": crc_ok})
 
 
 # ---------------------------------------------------------------- salvar imagens
@@ -282,23 +299,50 @@ def salva_imagem(img, pasta):
 # ---------------------------------------------------------------- comandos
 
 def monitor(args):
+    """Mostra o texto da placa, salva as fotos e repassa o teclado. Com --tela, pede o
+    framebuffer ("TELA" a cada segundo) e imprime cada quadro numa linha
+    "@@TELA <w> <h> <base64 do zlib dos pixels RGB565>", que a interface.py desenha."""
     porta = acha_porta(args.porta)
     if not porta:
         sys.exit("A porta COM da placa não apareceu (firmware com USB CDC está rodando?).")
-    print(f"Monitor em {porta}. Digite comandos (BOOT, PING, FOTO, FOTOISP); Ctrl+C sai.")
+    print(f"Monitor em {porta}. Comandos: BOOT, PING, FOTO, FOTOISP, LISTA, SLOT n; "
+          "botões: K1, ESQ, DIR, OK. Ctrl+C sai.")
     import matplotlib.image  # noqa: F401  carrega já, para não pausar a leitura na 1ª foto
     import numpy  # noqa: F401
     with abre_serial(porta) as ser:
+        trava = threading.Lock()  # duas threads escrevem na porta
+
+        def escreve(texto):
+            with trava:
+                ser.write(texto.encode() + b"\n")
+
         def teclado():
             for linha in sys.stdin:
-                ser.write(linha.strip().encode() + b"\n")
+                escreve(linha.strip())
+
+        def batimento():  # sem isto a placa para de mandar a tela em 3 s
+            while True:
+                escreve("TELA")
+                time.sleep(1.0)
+
         threading.Thread(target=teclado, daemon=True).start()
+        if args.tela:
+            threading.Thread(target=batimento, daemon=True).start()
         leitor = Leitor(ser)
+        meio_de_linha = False  # o último texto não terminou em \n
         try:
             while True:
                 item = leitor.proximo()
                 if item[0] == "texto":
                     print(item[1], end="", flush=True)
+                    meio_de_linha = not item[1].endswith("\n")
+                elif item[0] == "tela":
+                    v = item[1]
+                    if args.tela and v["crc_ok"]:
+                        dados = base64.b64encode(zlib.compress(v["dados"], 1)).decode()
+                        quebra = "\n" if meio_de_linha else ""  # a tela vai numa linha só dela
+                        print(f"{quebra}@@TELA {v['w']} {v['h']} {dados}", flush=True)
+                        meio_de_linha = False
                 else:
                     salva_imagem(item[1], args.pasta)
         except KeyboardInterrupt:
@@ -322,7 +366,7 @@ def foto(args):
                 break
             if item[0] == "texto":
                 print(item[1], end="", flush=True)
-            else:
+            elif item[0] == "imagem":
                 salva_imagem(item[1], args.pasta)
                 return
     sys.exit("A placa não mandou imagem em 10 s (o firmware trata USB_CMD_FOTO_*?).")
@@ -345,6 +389,8 @@ def main():
     ap.add_argument("--pasta", default=os.path.join(RAIZ, "capturas"),
                     help="onde salvar as imagens recebidas")
     ap.add_argument("--isp", action="store_true", help="foto: pede a imagem já processada")
+    ap.add_argument("--tela", action="store_true",
+                    help="monitor: pede a tela da câmera e imprime os quadros (interface.py)")
     args = ap.parse_args()
     {"compila": compila, "grava": grava, "monitor": monitor, "foto": foto,
      "tudo": tudo}[args.comando](args)

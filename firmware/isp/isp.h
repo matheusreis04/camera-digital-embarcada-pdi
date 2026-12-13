@@ -114,8 +114,13 @@ typedef struct {
     float limites_contraste[2]; /* equalização: pontas da curva, T[0] e T[255] */
 } isp_info_t;
 
+/* Gama padrão do projeto (o mesmo GAMA_PADRAO de pc/isp.py). Era 2,2 (o do sRGB), mas
+ * com o esticamento de contraste as fotos do OV7725 saíam claras e "leitosas"; 1,6 foi o
+ * mais natural na comparação com os RAW da placa (ver o comentário em pc/isp.py). */
+#define ISP_GAMA_PADRAO 1.6f
+
 /* Configuração equivalente aos padrões de pc/isp.py: BGGR, preto estimado,
- * gray world, esticamento de contraste, gama 2,2. */
+ * gray world, esticamento de contraste, gama ISP_GAMA_PADRAO. */
 isp_config_t isp_config_padrao(void);
 
 /* ISP completo: raw (BAYER8) -> trabalho (RGB16, buffer de rascunho) -> saida

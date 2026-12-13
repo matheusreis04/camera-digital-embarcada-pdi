@@ -40,5 +40,15 @@
 			<type>2</type>
 			<locationURI>PARENT-2-PROJECT_LOC/firmware/usb</locationURI>
 		</link>
+		<link>
+			<name>fs</name>
+			<type>2</type>
+			<locationURI>PARENT-2-PROJECT_LOC/firmware/fs</locationURI>
+		</link>
+		<link>
+			<name>gui</name>
+			<type>2</type>
+			<locationURI>PARENT-2-PROJECT_LOC/firmware/gui</locationURI>
+		</link>
 	</linkedResources>
 </projectDescription>

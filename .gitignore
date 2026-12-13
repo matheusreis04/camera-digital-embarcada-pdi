@@ -6,6 +6,7 @@ __pycache__/
 resultados/
 capturas/
 firmware/isp/teste/saida/
+firmware/fs/teste/saida/
 firmware/prototipo_isp_modular/tests/resultado_*
 firmware/prototipo_isp_modular/tests/saida_*
 firmware/prototipo_isp_modular/tests/comparacao_isp.png
