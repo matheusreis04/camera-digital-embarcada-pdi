@@ -8,7 +8,9 @@ Contexto completo, decisões e pinagem da placa: [`CLAUDE.md`](CLAUDE.md).
 
 ## Começo rápido
 
-**Interface gráfica:** dê dois cliques em `interface.bat` (ou rode `py ferramentas/interface.py`).
+**Interface gráfica:** dê dois cliques em `interface.bat`. Na primeira vez ele cria o ambiente
+virtual `.venv` e instala as dependências de `requirements.txt` (demora alguns minutos); depois
+só abre a interface com o Python do `.venv`.
 
 - **Aba "ISP no PC"**: abre um `.raw` da placa ou gera um RAW sintético. Escolhe o padrão Bayer,
   o balanço de branco, o contraste e o gama, e mostra cada etapa com histograma. Também compara
@@ -60,8 +62,10 @@ Use `py`, não `python`: neste PC o `python` pode abrir o Python do MSYS2, que n
 
 ## Instalação no PC
 
-- Python 3 com `numpy`, `matplotlib`, `opencv-python`, `pyserial` e `PyQt6`:
-  `py -m pip install numpy matplotlib opencv-python pyserial PyQt6`
+- Python 3 com `numpy`, `matplotlib`, `opencv-python`, `pyserial` e `PyQt6` (`requirements.txt`).
+  O `interface.bat` cria o `.venv` sozinho; à mão: `py -m venv .venv` e
+  `.venv\Scripts\python -m pip install -r requirements.txt`. Para os scripts de linha de comando,
+  use `.venv\Scripts\python` no lugar de `py`.
 - `gcc` (MSYS2 UCRT64) para os testes em C.
 - STM32CubeIDE e STM32CubeProgrammer para o firmware. A gravação é pelo USB-C (DFU), sem ST-Link.
 - O repositório da WeAct não vai para o git: baixe de

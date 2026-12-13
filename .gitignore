@@ -31,3 +31,6 @@ cena_*_ref.bmp
 
 # Cópias de segurança que o CubeIDE cria a cada "Generate Code"
 stm32cubeide/**/Backup/
+
+# Ambiente virtual do Python (criado pelo interface.bat)
+.venv/
